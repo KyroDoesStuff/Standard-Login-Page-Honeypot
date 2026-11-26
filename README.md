@@ -1,4 +1,4 @@
-# login-page honeypot
+# Standard Login Page Honepot
 
 > A tiny local Flask app that looks like a generic **admin login page**.
 > Every credential submitted is captured and **always rejected** — no real
@@ -14,7 +14,7 @@
 |---|---|
 | **Stack** | Python 3.10+ · Flask *(only dependency)* |
 | **Listens on** | `127.0.0.1:5000` |
-| **Captures** | `/login` credentials · every `GET`, including 404s |
+| **Captures** | `/login` credentials · every request, including 404s and non-GET scans |
 | **Stores** | `logs/attempts.jsonl` · `logs/visits.jsonl` |
 
 ## Quick start
@@ -44,12 +44,14 @@ cannot inject terminal escape sequences. `Ctrl+C` stops the server.
 
 ## What gets logged
 
-Both files are **JSON-lines**, appended thread-safely and never rewritten:
+Both files are **JSON-lines**, appended thread-safely, and rotated to a single
+`.1` backup at **5 MB**:
 
 - **`logs/attempts.jsonl`** — one record per `POST /login`: credentials, client
   IP, user agent, full headers.
-- **`logs/visits.jsonl`** — one record per `GET`, including 404s: page views and
-  path scanning.
+- **`logs/visits.jsonl`** — one record per request, including 404s and non-GET
+  scans: page views, probes, and path scanning. Static assets and the favicon
+  are skipped so page-view data stays meaningful.
 
 The `logs/` directory is created automatically and **git-ignored**.
 
@@ -61,6 +63,9 @@ py -3 view_logs.py --limit 200    # last 200
 py -3 view_logs.py --visits       # page views / recon
 py -3 view_logs.py --json         # raw JSON lines
 ```
+
+The viewer **escapes** non-printable characters (`\xNN`) in every field, so a
+poisoned log entry cannot inject terminal escape sequences or forge table rows.
 
 ## Testing it
 
@@ -90,9 +95,10 @@ logs/                  created at runtime
 - **Localhost only.** `HOST` and `PORT` are constants at the top of `app.py`.
   Binding to `0.0.0.0` exposes the page to your network — isolated lab only.
 - **Log-size caps.** Bodies over `MAX_CONTENT_LENGTH` (**4 KB**) are rejected
-  with `413` and never logged. Usernames and passwords are clipped to **128** and
-  **256** characters, and the record gets `credentials_truncated: true` when a
-  value was shortened — so one giant request cannot bloat the log files.
+  with the ordinary login error and never logged. Usernames and passwords are
+  clipped to **128** and **256** characters (`credentials_truncated: true` when
+  shortened), and user agents, referers, query strings, and header values are
+  clipped too — so no single request can bloat the log files.
 - **No debugger.** `app.debug` is `False` and `run_simple` is called with
   `use_debugger=False`; Flask's debug console would allow code execution.
 - **No execution.** Nothing submitted is run; no shell, no database.

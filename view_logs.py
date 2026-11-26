@@ -13,41 +13,43 @@ import argparse
 import json
 import os
 import sys
+from collections import deque
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ATTEMPTS_LOG = os.path.join(BASE_DIR, "logs", "attempts.jsonl")
 VISITS_LOG = os.path.join(BASE_DIR, "logs", "visits.jsonl")
 
 
-def load_records(path: str) -> list[dict] | None:
-    """Read JSON-lines, skipping blank or malformed lines. None if no file."""
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            records = []
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(record, dict):
-                    records.append(record)
-            return records
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        print(f"error: cannot read {path}: {exc}", file=sys.stderr)
-        return None
+def load_records(path: str, limit: int) -> tuple[list[dict], int]:
+    """Stream JSON-lines, keeping only the last `limit` records.
+
+    Returns (records, total). limit <= 0 keeps everything. Raises OSError if
+    the file cannot be read, including FileNotFoundError when it is missing.
+    """
+    records: deque[dict] = deque(maxlen=None if limit <= 0 else limit)
+    total = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                total += 1
+                records.append(record)
+    return list(records), total
 
 
 def clean(value, width: int) -> str:
     text = "" if value is None else str(value)
-    text = (
-        text.replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
+    # Escape every non-printable character (newlines, tabs, ESC, ...) so a
+    # malicious log entry cannot drive the terminal or forge table rows.
+    text = "".join(
+        char if char.isprintable() else f"\\x{ord(char):02x}"
+        for char in text
     )
     # Keep table output ASCII so any console encoding can print it.
     text = text.encode("ascii", "backslashreplace").decode("ascii")
@@ -101,18 +103,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     path = args.log or (VISITS_LOG if args.visits else ATTEMPTS_LOG)
-    records = load_records(path)
-    if records is None:
+    try:
+        records, total = load_records(path, args.limit)
+    except FileNotFoundError:
         print(f"no log file at {path}")
         print("start the app and submit a login first.")
         return 1
-    if not records:
+    except OSError as exc:
+        print(f"error: cannot read {path}: {exc}", file=sys.stderr)
+        return 1
+    if total == 0:
         print(f"{path} is empty")
         return 0
-
-    total = len(records)
-    if args.limit and args.limit > 0:
-        records = records[-args.limit :]
 
     print(f"{'visits' if args.visits else 'login attempts'}: {path}")
     print(f"showing {len(records)} of {total}\n")

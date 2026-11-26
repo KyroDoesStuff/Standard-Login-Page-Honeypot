@@ -1,8 +1,6 @@
 # Logs contain submitted credentials and request metadata - never commit them.
 logs/
 
-# Tooling metadata
-.commandcode/
 
 # Python
 __pycache__/

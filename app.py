@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Admin Portal - local login-page honeypot.
-
-Runs a fake login page on http://127.0.0.1:5000. Every submitted credential is
-recorded and always rejected; there is no real authentication.
-
-Logs:
-    logs/attempts.jsonl  one JSON object per submitted login
-    logs/visits.jsonl    one JSON object per GET request (page views / recon)
-
-Keep the UI in templates/ and static/ so it can be restyled without touching
-the capture logic below.
-"""
 
 from __future__ import annotations
 
@@ -44,6 +32,20 @@ MAX_CONTENT_LENGTH = 4096        # bytes, whole request body
 MAX_USERNAME_LENGTH = 128        # characters, stored/logged
 MAX_PASSWORD_LENGTH = 256        # characters, stored/logged
 
+# Cap request metadata too: headers are logged for every request, so an
+# oversized User-Agent or a flood of headers must not be able to bloat a record.
+MAX_UA_LENGTH = 512              # characters, user agent
+MAX_URL_LENGTH = 2048            # characters, query string
+MAX_HEADER_VALUE_LENGTH = 512    # characters, per header value
+MAX_HEADER_COUNT = 64            # headers stored per request
+MAX_HEADER_BYTES = 8192          # characters, all stored headers combined
+
+# Keep one rotated backup per log file so long scans cannot fill the disk.
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+STATIC_ENDPOINT = "static"
+IGNORED_VISIT_PATHS = {"/favicon.ico"}
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 app.debug = False                # never enable Flask's interactive debugger
@@ -63,25 +65,66 @@ def now_pair() -> tuple[str, str]:
 
 
 def ensure_log_dir() -> None:
-    os.makedirs(LOG_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+
+
+def _notify(message: str) -> None:
+    """Report a logging error. Replaced with display.notice() once it exists."""
+    print(message, file=sys.stderr, flush=True)
+
+
+def _rotate_if_needed(path: str) -> None:
+    """Rename the log to <path>.1 once it reaches MAX_LOG_BYTES."""
+    try:
+        if os.path.getsize(path) < MAX_LOG_BYTES:
+            return
+        os.replace(path, path + ".1")
+    except FileNotFoundError:
+        return
+    except OSError:
+        # A reader (e.g. view_logs.py) may hold the file on Windows; keep
+        # appending instead of losing the record.
+        return
 
 
 def append_json(path: str, record: dict) -> None:
     """Append one JSON object as a single line, with a lock for thread safety."""
     ensure_log_dir()
-    line = json.dumps(record, ensure_ascii=True, default=str)
+    line = json.dumps(record, ensure_ascii=True, default=str) + "\n"
     with _write_lock:
+        _rotate_if_needed(path)
         try:
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            # 0o600: logs hold submitted credentials, so keep them owner-only
+            # where the OS honours mode bits.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(line)
         except OSError as exc:
             # Never let a logging failure change what the attacker sees.
-            print(f"[honeypot] could not write {path}: {exc}", flush=True)
+            _notify(f"[honeypot] could not write {path}: {exc}")
+
+
+def clip_field(value: str | None, limit: int) -> str:
+    """Clip one attacker-controlled field for storage."""
+    if not value:
+        return ""
+    return value if len(value) <= limit else value[:limit]
 
 
 def request_headers() -> dict[str, str]:
-    """Full header set. Duplicate header names collapse to the last value."""
-    return {name: value for name, value in request.headers.items()}
+    """Header set, bounded in count and size. Duplicate names collapse to one."""
+    headers: dict[str, str] = {}
+    used = 0
+    for name, value in request.headers.items():
+        if len(headers) >= MAX_HEADER_COUNT:
+            break
+        name = clip_field(name, 64)
+        value = clip_field(value, MAX_HEADER_VALUE_LENGTH)
+        if used + len(name) + len(value) > MAX_HEADER_BYTES:
+            break
+        headers[name] = value
+        used += len(name) + len(value)
+    return headers
 
 
 def clip(text: str, limit: int) -> tuple[str, bool]:
@@ -103,13 +146,19 @@ def base_record(kind: str) -> dict:
         "timestamp_utc": utc,
         "timestamp_local": local,
         "client_ip": request.remote_addr,
-        "x_forwarded_for": request.headers.get("X-Forwarded-For"),
+        "x_forwarded_for": clip_field(
+            request.headers.get("X-Forwarded-For"), MAX_HEADER_VALUE_LENGTH
+        ),
         "method": request.method,
-        "path": request.path,
-        "query_string": request.query_string.decode("utf-8", "replace"),
-        "user_agent": request.headers.get("User-Agent", ""),
-        "referer": request.headers.get("Referer", ""),
-        "accept_language": request.headers.get("Accept-Language", ""),
+        "path": clip_field(request.path, MAX_URL_LENGTH),
+        "query_string": clip_field(
+            request.query_string.decode("utf-8", "replace"), MAX_URL_LENGTH
+        ),
+        "user_agent": clip_field(request.headers.get("User-Agent"), MAX_UA_LENGTH),
+        "referer": clip_field(request.headers.get("Referer"), MAX_HEADER_VALUE_LENGTH),
+        "accept_language": clip_field(
+            request.headers.get("Accept-Language"), MAX_HEADER_VALUE_LENGTH
+        ),
     }
 
 
@@ -255,24 +304,53 @@ class TerminalDisplay:
                 self.stream.write(self._row(row, False) + "\n")
                 self.stream.flush()
 
+    def notice(self, message: str) -> None:
+        """Print a one-off message above the table without corrupting it."""
+        with self._lock:
+            if self.interactive and self._rendered:
+                self.stream.write(f"\033[{self._rendered}A\033[J")
+            self.stream.write(f"{ANSI_RED}{message}{ANSI_RESET}\n")
+            self.stream.flush()
+            if self.interactive:
+                self._rendered = 0
+                self._redraw()
+
     def stop(self) -> None:
         self.stream.write("\n")
         self.stream.flush()
 
 
 display = TerminalDisplay()
+_notify = display.notice
 
 
 # -------------------------------------------------------------------------
 # Request capture
 # -------------------------------------------------------------------------
 @app.before_request
-def log_page_visit():
-    """Record every GET (including 404s) as a visit, separately from logins."""
-    if request.method == "GET":
-        record = base_record("visit")
-        record["headers"] = request_headers()
-        append_json(VISITS_LOG, record)
+def capture_request():
+    """Record every request except login submissions and static assets.
+
+    POST /login is stored by login() because it owns the credential fields.
+    Static files and the favicon are browser noise, not recon, so skipping
+    them keeps the visit log meaningful.
+    """
+    if request.endpoint == STATIC_ENDPOINT:
+        return
+    if request.path in IGNORED_VISIT_PATHS:
+        return
+    if request.method == "POST" and request.endpoint == "login":
+        return
+    record = base_record("visit")
+    record["headers"] = request_headers()
+    append_json(VISITS_LOG, record)
+
+
+@app.after_request
+def add_response_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 
 # -------------------------------------------------------------------------
@@ -285,8 +363,8 @@ def index():
 
 @app.errorhandler(413)
 def too_large(_error):
-    """Oversized body: look like a normal rejection, log nothing."""
-    return render_template("login.html", error=INVALID_MESSAGE, username=""), 413
+    """Oversized body: look like an ordinary failed login, log nothing."""
+    return render_template("login.html", error=INVALID_MESSAGE, username="")
 
 
 @app.post("/login")
@@ -308,7 +386,7 @@ def login():
     display.note_attempt(record)
 
     # Always reject - there is no valid credential.
-    return render_template("login.html", error=INVALID_MESSAGE, username=""), 200
+    return render_template("login.html", error=INVALID_MESSAGE, username=username)
 
 
 # -------------------------------------------------------------------------

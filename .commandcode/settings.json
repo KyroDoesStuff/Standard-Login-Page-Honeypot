@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(py:*)",
+      "Shell(dir:*)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
